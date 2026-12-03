@@ -1,0 +1,19 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Replace these two email addresses with your and your partner's Gmail addresses.
+    function isHouseholdMember() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in [
+          'REPLACE_WITH_YOUR_EMAIL@gmail.com',
+          'REPLACE_WITH_PARTNER_EMAIL@gmail.com'
+        ];
+    }
+
+    match /households/{householdId}/{document=**} {
+      allow read, write: if isHouseholdMember();
+    }
+  }
+}

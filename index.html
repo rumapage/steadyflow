@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#3D6B59" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>SteadyFlow — Calm Daily Organiser</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+
+    <!-- SLIM 44px TOP STRIP (starts collapsed for maximum schedule visibility) -->
+    <header class="top-strip">
+      <div class="top-strip-left">
+        <button id="btn-prev-day" class="icon-btn" aria-label="Previous day" title="Previous day">&#8249;</button>
+        <button id="btn-date-label" class="date-pill" title="Jump to Today">Today</button>
+        <button id="btn-next-day" class="icon-btn" aria-label="Next day" title="Next day">&#8250;</button>
+      </div>
+      <div class="top-strip-right">
+        <span id="sync-dot" class="sync-dot local" title="Local mode (saved on this device)"></span>
+        <button id="btn-quick-add" class="primary-mini-btn" aria-label="Add schedule item" title="Add schedule item">+</button>
+        <button id="btn-toggle-controls" class="controls-toggle-btn" aria-expanded="false">
+          Controls <span id="controls-caret">&#9662;</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- COLLAPSIBLE GLOBAL CONTROLS DRAWER -->
+    <section id="global-controls" class="controls-drawer hidden" aria-label="Schedule Controls">
+      <div class="control-row">
+        <span class="control-label">Life Happened</span>
+        <div class="btn-group">
+          <button id="btn-ripple-10" class="chip-btn warm">Push +10m</button>
+          <button id="btn-ripple-30" class="chip-btn warm">Push +30m</button>
+          <button id="btn-reset-breathe" class="chip-btn calm">+20m Reset &amp; Breathe</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">Grid Zoom</span>
+        <div class="btn-group segmented" role="group" aria-label="Timeline zoom">
+          <button class="seg-btn" data-zoom="60">1h</button>
+          <button class="seg-btn active" data-zoom="30">30m</button>
+          <button class="seg-btn" data-zoom="10">10m</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">Household</span>
+        <div class="btn-group segmented" role="group" aria-label="Household filter">
+          <button class="seg-btn active" data-owner="all">Both</button>
+          <button class="seg-btn" data-owner="me" id="filter-me-label">Mine</button>
+          <button class="seg-btn" data-owner="partner" id="filter-partner-label">Partner</button>
+          <button class="seg-btn" data-owner="together" id="filter-together-label">Together</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">Day Template</span>
+        <div class="btn-group wrap">
+          <select id="quick-template-select" class="compact-select" aria-label="Apply page template">
+            <option value="">Apply a Page Template…</option>
+          </select>
+          <button id="btn-save-day-template" class="chip-btn">Save Day as Template</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">Sync &amp; Calendar</span>
+        <div class="btn-group wrap">
+          <button id="btn-cloud-auth" class="chip-btn">Cloud &amp; Sync Settings</button>
+          <button id="btn-gcal-connect" class="chip-btn">Connect Google Calendar</button>
+          <button id="btn-gcal-refresh" class="chip-btn hidden">Refresh Calendar</button>
+          <button id="btn-theme-toggle" class="chip-btn" title="Toggle calm dark mode">Night Mode</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- MAIN CONTENT AREA -->
+    <main class="main-area">
+
+      <!-- TAB 1: DAILY SCHEDULE -->
+      <section id="view-schedule" class="tab-view active">
+        <div id="all-day-strip" class="all-day-strip hidden"></div>
+        <div id="default-day-banner" class="soft-banner hidden">
+          <span>Showing your future-day defaults — edit anything to make this day yours.</span>
+        </div>
+        <div id="timeline-scroll" class="timeline-scroll">
+          <div id="timeline-canvas" class="timeline-canvas">
+            <div id="time-axis" class="time-axis"></div>
+            <div id="calendar-rail" class="calendar-rail" aria-label="Google Calendar events"></div>
+            <div id="schedule-lane" class="schedule-lane" aria-label="Daily schedule">
+              <div id="grid-lines" class="grid-lines"></div>
+              <div id="now-indicator" class="now-indicator hidden"><span>Now</span></div>
+              <div id="calendar-expanded-layer" class="calendar-expanded-layer"></div>
+              <div id="blocks-layer" class="blocks-layer"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: TASKS & CONTEXT CARDS -->
+      <section id="view-tasks" class="tab-view">
+        <div class="subtab-bar">
+          <button class="subtab-btn active" data-subtab="context-cards">Context Cards</button>
+          <button class="subtab-btn" data-subtab="master-tasks">Master To-Do</button>
+        </div>
+
+        <!-- Subtab A: Living Context Cards -->
+        <div id="subtab-context-cards" class="subtab-panel active">
+          <div class="panel-header">
+            <div>
+              <h2>Living Context Cards</h2>
+              <p class="muted-text">Link any card inside a schedule block to check items off on the spot.</p>
+            </div>
+            <button id="btn-new-context-card" class="primary-btn">+ New Card</button>
+          </div>
+          <div id="context-cards-list" class="cards-grid"></div>
+        </div>
+
+        <!-- Subtab B: Master Tasks with Focus Lens -->
+        <div id="subtab-master-tasks" class="subtab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Master To-Do</h2>
+              <p class="muted-text">Filter gently to avoid overwhelm, or send an item straight to today.</p>
+            </div>
+            <button id="btn-new-task" class="primary-btn">+ New Task</button>
+          </div>
+
+          <div class="lens-bar" role="group" aria-label="Focus lens">
+            <button class="lens-btn active" data-lens="urgent">Urgent &amp; Important</button>
+            <button class="lens-btn" data-lens="quick">Low-Energy / Quick Wins</button>
+            <button class="lens-btn" data-lens="deadline">By Deadline</button>
+            <button class="lens-btn" data-lens="all">All Active</button>
+            <button class="lens-btn" data-lens="done">Completed</button>
+          </div>
+
+          <div id="tasks-list" class="stack-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: LIBRARY & PAGE TEMPLATES -->
+      <section id="view-library" class="tab-view">
+        <div class="subtab-bar">
+          <button class="subtab-btn active" data-subtab="lib-items">Reusable Blocks &amp; Routines</button>
+          <button class="subtab-btn" data-subtab="lib-templates">Page Templates</button>
+        </div>
+
+        <div id="subtab-lib-items" class="subtab-panel active">
+          <div class="panel-header">
+            <div>
+              <h2>Reusable Schedule Items</h2>
+              <p class="muted-text">Drop routines onto any day, or mark them as future-day defaults.</p>
+            </div>
+            <button id="btn-new-library-item" class="primary-btn">+ New Routine</button>
+          </div>
+          <div id="library-items-list" class="stack-list"></div>
+        </div>
+
+        <div id="subtab-lib-templates" class="subtab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Page Templates</h2>
+              <p class="muted-text">Swap your whole day layout (without touching Google Calendar).</p>
+            </div>
+            <button id="btn-save-template-from-tab" class="primary-btn">Save Current Day</button>
+          </div>
+          <div id="page-templates-list" class="stack-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SEARCHABLE DAILY LOG -->
+      <section id="view-log" class="tab-view">
+        <div class="panel-header">
+          <div>
+            <h2>Searchable Daily Log</h2>
+            <p class="muted-text">Automatically recorded from your daily schedules, checklists, and notes.</p>
+          </div>
+          <div class="btn-group">
+            <button id="btn-export-json" class="chip-btn">Export Backup</button>
+            <label class="chip-btn file-label">
+              Import
+              <input type="file" id="input-import-json" accept="application/json" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div class="search-bar-row">
+          <input type="search" id="log-search-input" class="text-input" placeholder="Search notes, GP, Bunnings, bushcare, checklists…" />
+          <select id="log-status-filter" class="compact-select" aria-label="Filter log status">
+            <option value="all">All Statuses</option>
+            <option value="done">Done</option>
+            <option value="adjusted">Adjusted</option>
+            <option value="planned">Planned</option>
+          </select>
+        </div>
+
+        <div id="daily-log-results" class="stack-list"></div>
+      </section>
+    </main>
+
+    <!-- BOTTOM TAB NAVIGATION (with Android gesture safe-area clearance) -->
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button class="nav-btn active" data-tab="schedule">
+        <span class="nav-icon">&#128197;</span>
+        <span class="nav-text">Schedule</span>
+      </button>
+      <button class="nav-btn" data-tab="tasks">
+        <span class="nav-icon">&#9745;</span>
+        <span class="nav-text">Lists</span>
+      </button>
+      <button class="nav-btn" data-tab="library">
+        <span class="nav-icon">&#10064;</span>
+        <span class="nav-text">Library</span>
+      </button>
+      <button class="nav-btn" data-tab="log">
+        <span class="nav-icon">&#128269;</span>
+        <span class="nav-text">Log</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- MODAL: BLOCK CONTROLS / NEW SCHEDULE ITEM -->
+  <div id="modal-block" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-block-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3 id="modal-block-title">Schedule Item</h3>
+        <button class="icon-btn modal-close" data-close="modal-block" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Quick Ad-Hoc Pills & Library Picker (shown when creating new) -->
+        <div id="quick-create-helpers" class="form-section">
+          <label class="field-label">Quick Ad-Hoc Label</label>
+          <div id="adhoc-pills-container" class="pill-wrap"></div>
+
+          <label class="field-label mt-sm">Or Pick From Saved Routines / Library</label>
+          <select id="block-from-library" class="text-input">
+            <option value="">Choose a saved schedule item…</option>
+          </select>
+        </div>
+
+        <div class="form-section">
+          <label class="field-label" for="block-title-input">Label</label>
+          <input type="text" id="block-title-input" class="text-input" placeholder="e.g., Go to Doctor, Morning Launch, Bench Reset" />
+        </div>
+
+        <div class="form-row-2">
+          <div>
+            <label class="field-label" for="block-start-input">Start Time</label>
+            <input type="time" id="block-start-input" class="text-input" step="600" />
+          </div>
+          <div>
+            <label class="field-label" for="block-duration-input">Duration (mins)</label>
+            <input type="number" id="block-duration-input" class="text-input" min="10" max="720" step="10" value="30" />
+          </div>
+        </div>
+
+        <div class="nudge-row">
+          <span class="muted-small">Quick nudge:</span>
+          <button type="button" class="mini-pill" data-nudge-start="-10">-10m start</button>
+          <button type="button" class="mini-pill" data-nudge-start="10">+10m start</button>
+          <button type="button" class="mini-pill" data-nudge-dur="-10">-10m len</button>
+          <button type="button" class="mini-pill" data-nudge-dur="10">+10m len</button>
+          <button type="button" class="mini-pill" data-nudge-dur="30">+30m len</button>
+        </div>
+
+        <div class="form-row-2">
+          <div>
+            <label class="field-label" for="block-owner-select">Who</label>
+            <select id="block-owner-select" class="text-input">
+              <option value="me">Mine</option>
+              <option value="partner">Partner</option>
+              <option value="together">Together</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="block-color-select">Calm Colour</label>
+            <select id="block-color-select" class="text-input">
+              <option value="sage">Sage (Routine / Home)</option>
+              <option value="clay">Clay (Health / Important)</option>
+              <option value="sky">Sky (Errands / Out)</option>
+              <option value="ochre">Ochre (Projects / Garden)</option>
+              <option value="lavender">Lavender (Rest / Recharge)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Checklist Items Builder -->
+        <div class="form-section">
+          <label class="field-label">Checklist Steps (shown cleanly on schedule)</label>
+          <div id="block-checklist-editor" class="checklist-editor"></div>
+          <div class="inline-add-row">
+            <input type="text" id="new-checklist-item-input" class="text-input" placeholder="e.g., Drive to practice (30m)" />
+            <button type="button" id="btn-add-checklist-item" class="chip-btn">Add</button>
+          </div>
+        </div>
+
+        <!-- Linked Context Cards Picker -->
+        <div class="form-section">
+          <label class="field-label">Link Context Cards (expandable inside this block)</label>
+          <div id="block-context-picker" class="pill-wrap"></div>
+        </div>
+
+        <!-- Status & Daily Log Note -->
+        <div class="form-section">
+          <div class="form-row-2">
+            <div>
+              <label class="field-label" for="block-status-select">Log Status</label>
+              <select id="block-status-select" class="text-input">
+                <option value="planned">Planned</option>
+                <option value="done">Done</option>
+                <option value="adjusted">Adjusted (Life Happened)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Smartwatch Ping</label>
+              <button type="button" id="btn-watch-ping" class="chip-btn full-width">Send Watch Reminder</button>
+            </div>
+          </div>
+          <label class="field-label mt-sm" for="block-note-input">Daily Log Note (searchable later)</label>
+          <textarea id="block-note-input" class="text-input" rows="2" placeholder="Optional note for your future self…"></textarea>
+        </div>
+
+        <!-- Reuse & Future Default Controls -->
+        <div class="form-section soft-box">
+          <label class="checkbox-row">
+            <input type="checkbox" id="block-save-library-cb" />
+            <span>Save to Reusable Library for later selection</span>
+          </label>
+          <label class="checkbox-row mt-xs">
+            <input type="checkbox" id="block-future-default-cb" />
+            <span>Make default at this start time for future days</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-footer space-between">
+        <div class="btn-group">
+          <button type="button" id="btn-delete-block" class="danger-ghost-btn hidden">Delete</button>
+          <button type="button" id="btn-move-tomorrow" class="chip-btn hidden">Move to Tomorrow</button>
+        </div>
+        <div class="btn-group">
+          <button type="button" class="chip-btn modal-close" data-close="modal-block">Cancel</button>
+          <button type="button" id="btn-save-block" class="primary-btn">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONTEXT CARD EDITOR -->
+  <div id="modal-context" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-context-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3 id="modal-context-title">Context Card</h3>
+        <button class="icon-btn modal-close" data-close="modal-context" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row-2">
+          <div>
+            <label class="field-label" for="context-title-input">Card Name</label>
+            <input type="text" id="context-title-input" class="text-input" placeholder="e.g., Bunnings, Next GP Visit" />
+          </div>
+          <div>
+            <label class="field-label" for="context-icon-input">Icon / Emoji</label>
+            <input type="text" id="context-icon-input" class="text-input" placeholder="e.g., 🩺 or 🔧" maxlength="4" />
+          </div>
+        </div>
+        <div class="form-section">
+          <label class="field-label">Items</label>
+          <div id="context-items-editor" class="checklist-editor"></div>
+          <div class="inline-add-row">
+            <input type="text" id="new-context-item-input" class="text-input" placeholder="Add an item to remember…" />
+            <button type="button" id="btn-add-context-item" class="chip-btn">Add</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer space-between">
+        <button type="button" id="btn-delete-context" class="danger-ghost-btn hidden">Delete Card</button>
+        <div class="btn-group">
+          <button type="button" class="chip-btn modal-close" data-close="modal-context">Cancel</button>
+          <button type="button" id="btn-save-context" class="primary-btn">Save Card</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: MASTER TASK EDITOR -->
+  <div id="modal-task" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-task-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3 id="modal-task-title">Task</h3>
+        <button class="icon-btn modal-close" data-close="modal-task" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-section">
+          <label class="field-label" for="task-title-input">What needs doing?</label>
+          <input type="text" id="task-title-input" class="text-input" placeholder="Keep it concrete and small…" />
+        </div>
+        <div class="form-row-2">
+          <div>
+            <label class="field-label" for="task-urgency-select">Urgency</label>
+            <select id="task-urgency-select" class="text-input">
+              <option value="high">High (Soon)</option>
+              <option value="medium" selected>Medium</option>
+              <option value="low">Low (Whenever)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="task-importance-select">Importance</label>
+            <select id="task-importance-select" class="text-input">
+              <option value="high">High</option>
+              <option value="medium" selected>Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div>
+            <label class="field-label" for="task-deadline-input">Soft Deadline (optional)</label>
+            <input type="date" id="task-deadline-input" class="text-input" />
+          </div>
+          <div>
+            <label class="field-label" for="task-energy-select">Energy Needed</label>
+            <select id="task-energy-select" class="text-input">
+              <option value="low">Low / Quick Win</option>
+              <option value="medium" selected>Steady</option>
+              <option value="high">Focused</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-section">
+          <label class="field-label" for="task-context-input">Context Tag</label>
+          <input type="text" id="task-context-input" class="text-input" placeholder="e.g., Home, Shed, Computer, Errands, Together" />
+        </div>
+        <div class="form-section">
+          <label class="field-label" for="task-notes-input">Notes / Sub-steps</label>
+          <textarea id="task-notes-input" class="text-input" rows="2" placeholder="Optional details…"></textarea>
+        </div>
+      </div>
+      <div class="modal-footer space-between">
+        <button type="button" id="btn-delete-task" class="danger-ghost-btn hidden">Delete</button>
+        <div class="btn-group">
+          <button type="button" class="chip-btn modal-close" data-close="modal-task">Cancel</button>
+          <button type="button" id="btn-save-task" class="primary-btn">Save Task</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CLOUD SYNC & GOOGLE CALENDAR SETTINGS -->
+  <div id="modal-sync" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-sync-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3 id="modal-sync-title">Sync, Household &amp; Google Calendar</h3>
+        <button class="icon-btn modal-close" data-close="modal-sync" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="soft-box">
+          <strong>Live Sync Status:</strong>
+          <p id="sync-status-detail" class="muted-text mt-xs"></p>
+          <div class="btn-group mt-sm">
+            <button id="btn-firebase-signin" class="primary-btn hidden">Sign in with Google</button>
+            <button id="btn-firebase-signout" class="chip-btn hidden">Sign Out</button>
+          </div>
+        </div>
+
+        <div class="soft-box mt-md">
+          <strong>Google Calendar Overlay &amp; Watch Pings</strong>
+          <p id="gcal-status-detail" class="muted-text mt-xs">Connect your Google Calendar to display personal &amp; shared family events in the left rail.</p>
+          <div class="btn-group mt-sm">
+            <button id="btn-modal-gcal-connect" class="primary-btn">Connect Google Calendar</button>
+            <button id="btn-modal-gcal-disconnect" class="chip-btn hidden">Disconnect</button>
+          </div>
+
+          <div id="gcal-calendars-section" class="hidden mt-md">
+            <label class="field-label">Calendars to show in the left rail:</label>
+            <div id="gcal-calendar-checkboxes" class="stack-list-tight"></div>
+
+            <label class="field-label mt-sm" for="gcal-reminder-target">Calendar for Smartwatch Reminder Pings:</label>
+            <select id="gcal-reminder-target" class="text-input"></select>
+          </div>
+        </div>
+
+        <div class="soft-box mt-md">
+          <strong>Fresh Start / Starter Data</strong>
+          <p class="muted-text mt-xs">Clear the sample schedule items so you can start with a clean slate (keeps your Page Templates and Context Cards unless you choose full wipe).</p>
+          <div class="btn-group mt-sm">
+            <button id="btn-clear-today" class="chip-btn">Clear Today's Schedule</button>
+            <button id="btn-reset-demo" class="danger-ghost-btn">Reset All Local Data</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="primary-btn modal-close" data-close="modal-sync">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATION -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Firebase Compat SDKs (loaded only when online; app gracefully falls back to Local Mode if offline/unconfigured) -->
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+  <!-- Google Identity Services (for live Google Calendar OAuth2) -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+
+  <!-- SteadyFlow Configuration & App Logic -->
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
