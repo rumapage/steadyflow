@@ -16,13 +16,13 @@
   const DAY_END_MIN = (CFG.dayEndHour ?? 22) * 60;
   const ZOOM_PX_PER_HOUR = { 60: 72, 30: 132, 10: 300 };
 
-  const ADHOC_PILLS = [
-    { label: 'Rest / Recharge', duration: 30, color: 'lavender' },
-    { label: 'Garden / Outside', duration: 40, color: 'ochre' },
-    { label: 'Admin / Computer', duration: 30, color: 'sky' },
-    { label: 'Meal / Cuppa', duration: 30, color: 'sage' },
-    { label: 'Buffer / Reset', duration: 20, color: 'lavender' },
-    { label: 'Errand Run', duration: 60, color: 'sky' },
+  const DEFAULT_ADHOC_PILLS = [
+    { label: 'Rest / Recharge', duration: 30, color: 'lavender', owner: 'me' },
+    { label: 'Garden / Outside', duration: 40, color: 'ochre', owner: 'me' },
+    { label: 'Admin / Computer', duration: 30, color: 'sky', owner: 'me' },
+    { label: 'Meal / Cuppa', duration: 30, color: 'sage', owner: 'me' },
+    { label: 'Buffer / Reset', duration: 20, color: 'lavender', owner: 'me' },
+    { label: 'Errand Run', duration: 60, color: 'sky', owner: 'me' },
     { label: 'Together Time', duration: 60, color: 'sage', owner: 'together' }
   ];
 
@@ -506,6 +506,7 @@
     expandedCalIds: new Set(),
     calLayers: {}, // eventId -> 'back' | 'front'
     expandedInlineCards: new Set(), // "blockId::cardId"
+    editingPills: false,
 
     // Cloud & Google Calendar state
     cloudMode: false,
@@ -535,10 +536,17 @@
   };
 
   // =========================================================================
-  // STORAGE LAYER (Local Mode + Atomic Block-Level Firestore Sync v2)
+  // STORAGE LAYER (Local Mode + Atomic Block-Level Firestore Sync v3)
   // =========================================================================
   const LOCAL_STORAGE_KEY = 'steadyflow_v1_store';
   const PENDING_OPS_KEY = 'steadyflow_v2_pending_ops';
+
+  function getAdhocPills() {
+    if (Array.isArray(state.settings.adhocPills)) {
+      return state.settings.adhocPills;
+    }
+    return clone(DEFAULT_ADHOC_PILLS);
+  }
 
   function loadPendingOps() {
     try {
@@ -756,7 +764,7 @@
         const remaining = loadPendingOps().filter((o) => o.opId !== head.opId);
         savePendingOps(remaining);
       }
-      updateSyncIndicator('online', `Live household sync active (v2 · ${state.firebaseUser.email})`);
+      updateSyncIndicator('online', `Live household sync active (v3 · ${state.firebaseUser.email})`);
     } catch (e) {
       console.error('Firestore merge sync error:', e);
       if (e && e.code === 'permission-denied') {
@@ -856,8 +864,6 @@
         firebase.initializeApp(CFG.firebase);
       }
       state.db = firebase.firestore();
-      // Force reliable HTTPS long-polling (prevents Android PWA silent stream stalls)
-      // and avoid IndexedDB multi-tab persistence locks.
       try {
         state.db.settings({ experimentalForceLongPolling: true });
       } catch (settingsErr) {
@@ -890,7 +896,6 @@
 
         state.firebaseUser = user;
         $('btn-firebase-signin').classList.add('hidden');
-        $('btn-firebase-signout').classList.add('hidden');
         $('btn-firebase-signout').classList.remove('hidden');
         updateSyncIndicator('syncing', `Connecting live sync as ${user.email}…`);
 
@@ -912,7 +917,6 @@
     const root = householdRef();
     const collections = ['days', 'contextCards', 'tasks', 'library', 'templates'];
 
-    // Seed starter cards/templates once if the cloud household is brand new
     if (!state.hasSeededCloud) {
       state.hasSeededCloud = true;
       try {
@@ -943,7 +947,7 @@
           }
           state[col] = map;
           persistLocalStore();
-          updateSyncIndicator('online', `Live household sync active (v2 · ${state.firebaseUser.email})`);
+          updateSyncIndicator('online', `Live household sync active (v3 · ${state.firebaseUser.email})`);
           renderAll();
         },
         (err) => {
@@ -959,6 +963,10 @@
         state.settings = Object.assign(state.settings, doc.data());
         applyTheme();
         persistLocalStore();
+        const modal = $('modal-block');
+        if (modal && !modal.classList.contains('hidden') && !state.editingBlockId && !state.editingLibraryId) {
+          renderAdhocPillsUI();
+        }
       }
     });
     state.unsubscribers.push(unsubSettings);
@@ -982,8 +990,13 @@
           state[col] = map;
         })
       );
+      const settingsSnap = await root.collection('meta').doc('settings').get({ source: 'server' });
+      if (settingsSnap.exists) {
+        state.settings = Object.assign(state.settings, settingsSnap.data());
+        applyTheme();
+      }
       persistLocalStore();
-      updateSyncIndicator('online', `Live household sync active (v2 · ${state.firebaseUser.email})`);
+      updateSyncIndicator('online', `Live household sync active (v3 · ${state.firebaseUser.email})`);
       renderAll();
       if (showFeedback) showToast('Synced with cloud.');
     } catch (e) {
@@ -1056,7 +1069,6 @@
           );
           showToast('Google Calendar connected.');
           onGcalConnected();
-          // Ensure Firestore listeners stay fresh after returning from Google OAuth
           if (state.cloudMode && state.firebaseUser) {
             attachFirestoreListeners();
           }
@@ -1270,7 +1282,6 @@
     if (state.gcalToken && state.gcalEventsByDate[dateKey]) {
       return state.gcalEventsByDate[dateKey];
     }
-    // Helpful demo events in Local Mode when Google Calendar is not yet linked
     if (!CFG.googleClientId && dateKey === todayKey()) {
       return {
         allDay: [],
@@ -1347,7 +1358,7 @@
     const axisFrag = document.createDocumentFragment();
     const gridFrag = document.createDocumentFragment();
 
-    const step = state.zoom; // 60, 30, or 10 mins
+    const step = state.zoom;
     for (let m = DAY_START_MIN; m < DAY_END_MIN; m += step) {
       const top = (m - DAY_START_MIN) * pxPerMin;
       const isHour = m % 60 === 0;
@@ -1470,7 +1481,6 @@
       .slice()
       .sort((a, b) => a.startMin - b.startMin || (b.duration || 30) - (a.duration || 30));
 
-    // Simple side-by-side lane layout for overlapping blocks
     const layoutInfo = computeOverlapLanes(visibleBlocks);
 
     visibleBlocks.forEach((blk, idx) => {
@@ -1482,7 +1492,6 @@
       const widthPct = 100 / cols;
       const leftPct = col * widthPct;
 
-      // Check if overlapping any calendar event
       const overlappingCal = calData.timed.find((ev) => blk.startMin < ev.endMin && (blk.startMin + dur) > ev.startMin);
 
       const el = document.createElement('article');
@@ -1492,7 +1501,6 @@
       el.style.left = `calc(${leftPct}% + 5px)`;
       el.style.width = `calc(${widthPct}% - 11px)`;
 
-      // Owner pill only when relevant (keeps Mine clean & calm)
       const ownerBadge =
         blk.owner && blk.owner !== 'me'
           ? `<span class="owner-badge">${escapeHtml(CFG.memberNames[blk.owner] || blk.owner)}</span>`
@@ -1501,7 +1509,6 @@
         ? `<span class="during-badge">During: ${escapeHtml(overlappingCal.title)}</span>`
         : '';
 
-      // Checklist HTML (cleanly shown directly inside block)
       const checklistHtml = (blk.checklist || []).length
         ? `<ul class="block-checklist">
             ${blk.checklist
@@ -1516,7 +1523,6 @@
           </ul>`
         : '';
 
-      // Linked Context Card Pills + Inline Expanded Card Panels
       const validLinkedCards = (blk.linkedCardIds || [])
         .map((cid) => state.contextCards[cid])
         .filter(Boolean);
@@ -1569,22 +1575,18 @@
         <div class="block-head">
           <div class="block-title-wrap">
             <span class="block-title">${escapeHtml(blk.title)}</span>
-            ${ownerBadge}
-            ${duringBadge}
+            ${ownerBadge}${duringBadge}
           </div>
           <button type="button" class="block-menu-btn" aria-label="Time & block controls" title="Time, duration & block controls">&#8942;</button>
         </div>
-        ${checklistHtml}
-        ${linkedHtml}
+        ${checklistHtml}${linkedHtml}
       `;
 
-      // Wire ⋮ controls button
       el.querySelector('.block-menu-btn').addEventListener('click', (e) => {
         e.stopPropagation();
         openEditBlockModal(blk.id);
       });
 
-      // Wire checklist checkboxes
       el.querySelectorAll('input[data-check-id]').forEach((cb) => {
         cb.addEventListener('change', (e) => {
           e.stopPropagation();
@@ -1592,7 +1594,6 @@
         });
       });
 
-      // Wire linked context card pills
       el.querySelectorAll('.context-link-pill').forEach((btn) => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -1606,7 +1607,6 @@
         });
       });
 
-      // Wire collapse inside inline context panel
       el.querySelectorAll('[data-collapse-card]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -1615,7 +1615,6 @@
         });
       });
 
-      // Wire live context card item toggles right inside the schedule block
       el.querySelectorAll('input[data-ctx-card]').forEach((cb) => {
         cb.addEventListener('change', (e) => {
           e.stopPropagation();
@@ -1623,7 +1622,6 @@
         });
       });
 
-      // Wire inline quick-add to context card
       el.querySelectorAll('[data-ctx-add-btn]').forEach((btn) => {
         const cid = btn.dataset.ctxAddBtn;
         const inp = el.querySelector(`[data-ctx-add-input="${cid}"]`);
@@ -1772,21 +1770,155 @@
     $(id).classList.add('hidden');
   }
 
-  function populateBlockModalHelpers() {
-    // Quick Ad-Hoc Pills
+  function renderAdhocPillsUI() {
     const pillsWrap = $('adhoc-pills-container');
-    pillsWrap.innerHTML = ADHOC_PILLS.map(
-      (p, idx) => `<button type="button" class="mini-pill" data-adhoc-idx="${idx}">${escapeHtml(p.label)}</button>`
-    ).join('');
-    pillsWrap.querySelectorAll('[data-adhoc-idx]').forEach((btn) => {
+    if (!pillsWrap) return;
+
+    const pills = getAdhocPills();
+    const meName = (CFG.memberNames && CFG.memberNames.me) || 'Mine';
+    const partnerName = (CFG.memberNames && CFG.memberNames.partner) || 'Partner';
+    const togetherName = (CFG.memberNames && CFG.memberNames.together) || 'Together';
+
+    if (!state.editingPills) {
+      pillsWrap.innerHTML =
+        pills
+          .map(
+            (p, idx) =>
+              `<button type="button" class="mini-pill" data-adhoc-idx="${idx}" title="${p.duration || 30}m">${escapeHtml(p.label)}</button>`
+          )
+          .join('') +
+        `<button type="button" class="mini-pill" id="btn-toggle-edit-pills" style="border-style:dashed;opacity:0.85" title="Add or remove quick pills">&#9998; Edit pills</button>`;
+
+      pillsWrap.querySelectorAll('[data-adhoc-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const p = pills[Number(btn.dataset.adhocIdx)];
+          if (!p) return;
+          $('block-title-input').value = p.label;
+          $('block-duration-input').value = p.duration || 30;
+          $('block-color-select').value = p.color || 'sage';
+          $('block-owner-select').value = p.owner || 'me';
+        });
+      });
+
+      const editBtn = $('btn-toggle-edit-pills');
+      if (editBtn) {
+        editBtn.addEventListener('click', () => {
+          state.editingPills = true;
+          renderAdhocPillsUI();
+        });
+      }
+      return;
+    }
+
+    // Edit Mode: remove buttons on existing pills + compact inline form to add new pills
+    const editChipsHtml = pills.length
+      ? pills
+          .map(
+            (p, idx) => `
+            <span class="mini-pill" style="display:inline-flex;align-items:center;gap:6px;padding-right:6px">
+              <span>${escapeHtml(p.label)} (${p.duration || 30}m)</span>
+              <button type="button" data-del-pill="${idx}" aria-label="Remove ${escapeHtml(p.label)}" style="border:none;background:none;color:inherit;font-weight:700;font-size:14px;line-height:1;cursor:pointer;padding:0 2px">&times;</button>
+            </span>`
+          )
+          .join('')
+      : `<span class="muted-small">No quick pills yet — add one below.</span>`;
+
+    pillsWrap.innerHTML = `
+      <div style="width:100%;display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        ${editChipsHtml}
+        <button type="button" class="chip-btn" id="btn-done-edit-pills">Done</button>
+      </div>
+      <div style="width:100%;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:10px;background:var(--bg);display:flex;flex-direction:column;gap:6px">
+        <div class="muted-small" style="font-weight:600">Add a quick pill:</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          <input type="text" id="new-pill-label" class="text-input" placeholder="Pill label (e.g. Morning Walk)" style="flex:1 1 150px;min-width:130px" />
+          <select id="new-pill-duration" class="text-input" style="flex:0 0 auto;width:auto" aria-label="Duration">
+            <option value="15">15m</option>
+            <option value="20">20m</option>
+            <option value="30" selected>30m</option>
+            <option value="40">40m</option>
+            <option value="45">45m</option>
+            <option value="60">60m</option>
+            <option value="90">90m</option>
+            <option value="120">2h</option>
+          </select>
+          <select id="new-pill-color" class="text-input" style="flex:0 0 auto;width:auto" aria-label="Colour">
+            <option value="sage">Sage</option>
+            <option value="ochre">Ochre</option>
+            <option value="sky">Sky</option>
+            <option value="lavender">Lavender</option>
+            <option value="clay">Clay</option>
+          </select>
+          <select id="new-pill-owner" class="text-input" style="flex:0 0 auto;width:auto" aria-label="Who">
+            <option value="me">${escapeHtml(meName)}</option>
+            <option value="partner">${escapeHtml(partnerName)}</option>
+            <option value="together">${escapeHtml(togetherName)}</option>
+          </select>
+          <button type="button" class="primary-btn" id="btn-add-new-pill">+ Add Pill</button>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button type="button" class="cal-layer-btn" id="btn-reset-default-pills">Reset defaults</button>
+        </div>
+      </div>
+    `;
+
+    pillsWrap.querySelectorAll('[data-del-pill]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const p = ADHOC_PILLS[Number(btn.dataset.adhocIdx)];
-        $('block-title-input').value = p.label;
-        $('block-duration-input').value = p.duration;
-        $('block-color-select').value = p.color;
-        if (p.owner) $('block-owner-select').value = p.owner;
+        const idx = Number(btn.dataset.delPill);
+        const updated = getAdhocPills();
+        const removed = updated.splice(idx, 1)[0];
+        state.settings.adhocPills = updated;
+        saveSettings();
+        renderAdhocPillsUI();
+        if (removed) showToast(`Removed "${removed.label}".`);
       });
     });
+
+    $('btn-done-edit-pills').addEventListener('click', () => {
+      state.editingPills = false;
+      renderAdhocPillsUI();
+    });
+
+    const addPillAction = () => {
+      const labelInp = $('new-pill-label');
+      const label = labelInp.value.trim();
+      if (!label) {
+        showToast('Enter a short label for the pill.');
+        return;
+      }
+      const updated = getAdhocPills();
+      updated.push({
+        label,
+        duration: Number($('new-pill-duration').value) || 30,
+        color: $('new-pill-color').value || 'sage',
+        owner: $('new-pill-owner').value || 'me'
+      });
+      state.settings.adhocPills = updated;
+      saveSettings();
+      renderAdhocPillsUI();
+      showToast(`Added "${label}" pill.`);
+    };
+
+    $('btn-add-new-pill').addEventListener('click', addPillAction);
+    $('new-pill-label').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addPillAction();
+      }
+    });
+
+    $('btn-reset-default-pills').addEventListener('click', () => {
+      if (confirm('Restore the 7 starter quick pills?')) {
+        state.settings.adhocPills = clone(DEFAULT_ADHOC_PILLS);
+        saveSettings();
+        renderAdhocPillsUI();
+        showToast('Restored default quick pills.');
+      }
+    });
+  }
+
+  function populateBlockModalHelpers() {
+    renderAdhocPillsUI();
 
     // Reusable Library Dropdown
     const libSel = $('block-from-library');
@@ -1866,6 +1998,7 @@
     state.editingBlockId = null;
     state.editingBlockSourceLibId = null;
     state.editingLibraryId = null;
+    state.editingPills = false;
     $('modal-block-title').textContent = 'New Schedule Item';
     $('quick-create-helpers').classList.remove('hidden');
     $('btn-delete-block').classList.add('hidden');
@@ -1958,7 +2091,6 @@
       return;
     }
 
-    // Grab any text left in the inline checklist input so nothing is accidentally lost
     const pendingStep = $('new-checklist-item-input').value.trim();
     if (pendingStep) {
       state.draftChecklist.push({ id: uid('ck'), text: pendingStep, done: false });
@@ -1980,7 +2112,6 @@
     }));
     const linkedCardIds = Array.from(state.draftLinkedCards);
 
-    // Case A: Editing directly from Library tab
     if (state.editingLibraryId) {
       const libId = state.editingLibraryId === '__new__' ? uid('lib') : state.editingLibraryId;
       saveDoc('library', libId, {
@@ -2000,7 +2131,6 @@
       return;
     }
 
-    // Case B: Saving onto Current Day Schedule (atomic block-level merge)
     const blockPayload = {
       id: state.editingBlockId || uid('blk'),
       title,
@@ -2023,7 +2153,6 @@
       matchSourceLibraryId: state.editingBlockSourceLibId || null
     });
 
-    // Also save to Reusable Library / Future Defaults if checked
     if (saveToLib || makeFutureDefault) {
       const existingLib = Object.values(state.library).find(
         (i) => i.title.toLowerCase() === title.toLowerCase()
@@ -2268,8 +2397,7 @@
         <div class="task-badges">
           <span class="tag-pill ${t.urgency === 'high' ? 'high' : ''}">Urgency: ${escapeHtml(t.urgency)}</span>
           <span class="tag-pill ${t.importance === 'high' ? 'high' : ''}">Importance: ${escapeHtml(t.importance)}</span>
-          <span class="tag-pill ${t.energy === 'low' ? 'good' : ''}">Energy: ${escapeHtml(t.energy)}</span>
-          ${t.deadline ? `<span class="tag-pill calm">Target: ${escapeHtml(t.deadline)}</span>` : ''}
+          <span class="tag-pill ${t.energy === 'low' ? 'good' : ''}">Energy: ${escapeHtml(t.energy)}</span>${t.deadline ? `<span class="tag-pill calm">Target: ${escapeHtml(t.deadline)}</span>` : ''}
           ${t.context ? `<span class="tag-pill">@${escapeHtml(t.context)}</span>` : ''}
         </div>
       </div>`
@@ -2347,7 +2475,6 @@
   // LIBRARY & PAGE TEMPLATES
   // =========================================================================
   function renderLibrary() {
-    // 1. Reusable Schedule Items
     const libWrap = $('library-items-list');
     const items = Object.values(state.library).sort((a, b) => (a.defaultStart || 0) - (b.defaultStart || 0));
 
@@ -2360,8 +2487,7 @@
               <div>
                 <div class="card-box-title">${escapeHtml(item.title)}</div>
                 <div class="muted-small">
-                  ${minsToFriendly(item.defaultStart ?? 8 * 60)} · ${item.duration || 30}m · ${(item.checklist || []).length} step(s)
-                  ${item.isFutureDefault ? ' · <strong style="color:var(--primary)">Future-Day Default</strong>' : ''}
+                  ${minsToFriendly(item.defaultStart ?? 8 * 60)} · ${item.duration || 30}m · ${(item.checklist || []).length} step(s)${item.isFutureDefault ? ' · <strong style="color:var(--primary)">Future-Day Default</strong>' : ''}
                 </div>
               </div>
               <div class="btn-group">
@@ -2370,636 +2496,4 @@
               </div>
             </div>
             <label class="checkbox-row">
-              <input type="checkbox" data-default-lib="${escapeHtml(item.id)}" ${item.isFutureDefault ? 'checked' : ''} />
-              <span class="muted-small">Auto-populate at ${minsToFriendly(item.defaultStart ?? 8 * 60)} on future days</span>
-            </label>
-          </div>`
-          )
-          .join('')
-      : `<div class="card-box"><p class="muted-text">No saved routines yet.</p></div>`;
-
-    libWrap.querySelectorAll('[data-drop-lib]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const item = state.library[btn.dataset.dropLib];
-        if (!item) return;
-        const newBlock = {
-          id: uid('blk'),
-          title: item.title,
-          startMin: item.defaultStart ?? 9 * 60,
-          duration: item.duration || 30,
-          owner: item.owner || 'me',
-          color: item.color || 'sage',
-          status: 'planned',
-          note: '',
-          linkedCardIds: [...(item.linkedCardIds || [])],
-          checklist: (item.checklist || []).map((c) => ({ id: uid('ck'), text: c.text, done: false }))
-        };
-        mutateDay(state.currentDate, { type: 'upsertBlock', block: newBlock });
-        switchTab('schedule');
-        renderSchedule();
-        showToast(`Added "${item.title}" to ${friendlyDateLabel(state.currentDate)}.`);
-      });
-    });
-
-    libWrap.querySelectorAll('[data-edit-lib]').forEach((btn) => {
-      btn.addEventListener('click', () => openEditLibraryModal(btn.dataset.editLib));
-    });
-
-    libWrap.querySelectorAll('[data-default-lib]').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        const item = state.library[cb.dataset.defaultLib];
-        if (!item) return;
-        item.isFutureDefault = cb.checked;
-        saveDoc('library', item.id, item);
-        renderLibrary();
-        renderSchedule();
-      });
-    });
-
-    // 2. Page Templates (both in Library tab & Quick Controls dropdown)
-    const tplWrap = $('page-templates-list');
-    const tplSelect = $('quick-template-select');
-    const templates = Object.values(state.templates).sort((a, b) => a.name.localeCompare(b.name));
-
-    tplSelect.innerHTML =
-      `<option value="">Apply a Page Template…</option>` +
-      templates.map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`).join('');
-
-    tplWrap.innerHTML = templates.length
-      ? templates
-          .map(
-            (t) => `
-          <div class="card-box">
-            <div class="card-box-head">
-              <div>
-                <div class="card-box-title">${escapeHtml(t.name)}</div>
-                <div class="muted-small">${escapeHtml(t.description || `${(t.blocks || []).length} schedule blocks`)}</div>
-              </div>
-              <div class="btn-group">
-                <button type="button" class="primary-btn" data-apply-tpl="${escapeHtml(t.id)}">Apply</button>
-                <button type="button" class="icon-btn" data-del-tpl="${escapeHtml(t.id)}" title="Delete template">&times;</button>
-              </div>
-            </div>
-          </div>`
-          )
-          .join('')
-      : `<div class="card-box"><p class="muted-text">No Page Templates saved yet.</p></div>`;
-
-    tplWrap.querySelectorAll('[data-apply-tpl]').forEach((btn) => {
-      btn.addEventListener('click', () => applyPageTemplate(btn.dataset.applyTpl));
-    });
-    tplWrap.querySelectorAll('[data-del-tpl]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        if (confirm('Delete this Page Template?')) {
-          deleteDoc('templates', btn.dataset.delTpl);
-          renderLibrary();
-        }
-      });
-    });
-  }
-
-  function applyPageTemplate(templateId) {
-    const tpl = state.templates[templateId];
-    if (!tpl) return;
-    const { record } = getDayRecord(state.currentDate);
-    let replace = true;
-    if (record.blocks && record.blocks.length) {
-      replace = confirm(
-        `Apply "${tpl.name}" to ${friendlyDateLabel(state.currentDate)}?\n\nOK = Replace today's flexible schedule blocks (Google Calendar stays untouched)\nCancel = Keep existing blocks and cancel`
-      );
-      if (!replace) return;
-    }
-
-    const newBlocks = (tpl.blocks || []).map((b) => ({
-      id: uid('blk'),
-      title: b.title,
-      startMin: b.startMin,
-      duration: b.duration || 30,
-      owner: b.owner || 'me',
-      color: b.color || 'sage',
-      status: 'planned',
-      note: '',
-      linkedCardIds: [...(b.linkedCardIds || [])],
-      checklist: (b.checklist || []).map((c) => ({ id: uid('ck'), text: c.text, done: false }))
-    }));
-
-    mutateDay(state.currentDate, {
-      type: 'replaceDay',
-      blocks: newBlocks,
-      templateApplied: tpl.name
-    });
-    switchTab('schedule');
-    renderSchedule();
-    showToast(`Applied "${tpl.name}" (calendar untouched).`);
-  }
-
-  function saveCurrentDayAsTemplate() {
-    const { record } = getDayRecord(state.currentDate);
-    if (!record.blocks || !record.blocks.length) {
-      showToast('Add at least one schedule item to this day before saving it as a template.');
-      return;
-    }
-    const name = prompt('Name this Page Template (e.g., Ordinary Day at Home, Bushcare Day, Quiet Recovery Day):');
-    if (!name || !name.trim()) return;
-    const id = uid('tpl');
-    saveDoc('templates', id, {
-      id,
-      name: name.trim(),
-      description: `${record.blocks.length} blocks saved from ${friendlyDateLabel(state.currentDate)}`,
-      blocks: record.blocks.map((b) => ({
-        title: b.title,
-        startMin: b.startMin,
-        duration: b.duration || 30,
-        owner: b.owner || 'me',
-        color: b.color || 'sage',
-        linkedCardIds: [...(b.linkedCardIds || [])],
-        checklist: (b.checklist || []).map((c) => ({ id: uid('ck'), text: c.text, done: false }))
-      }))
-    });
-    renderLibrary();
-    showToast(`Saved Page Template "${name.trim()}".`);
-  }
-
-  // =========================================================================
-  // AUTOMATIC SEARCHABLE DAILY LOG + BACKUP/RESTORE
-  // =========================================================================
-  function renderLog() {
-    const query = ($('log-search-input').value || '').trim().toLowerCase();
-    const statusFilter = $('log-status-filter').value;
-    const wrap = $('daily-log-results');
-
-    const sortedDates = Object.keys(state.days).sort((a, b) => b.localeCompare(a));
-    const entries = [];
-
-    sortedDates.forEach((dateKey) => {
-      const day = state.days[dateKey];
-      (day.blocks || []).forEach((blk) => {
-        if (statusFilter !== 'all' && (blk.status || 'planned') !== statusFilter) return;
-        const checklistStr = (blk.checklist || []).map((c) => c.text).join(' ');
-        const cardsStr = (blk.linkedCardIds || [])
-          .map((cid) => (state.contextCards[cid] ? state.contextCards[cid].title : ''))
-          .join(' ');
-        const haystack = `${dateKey} ${blk.title} ${blk.note || ''} ${checklistStr} ${cardsStr}`.toLowerCase();
-        if (!query || haystack.includes(query)) {
-          entries.push({ dateKey, blk });
-        }
-      });
-    });
-
-    if (!entries.length) {
-      wrap.innerHTML = `<div class="card-box"><p class="muted-text">No log entries match your search yet.</p></div>`;
-      return;
-    }
-
-    wrap.innerHTML = entries
-      .slice(0, 80)
-      .map(({ dateKey, blk }) => {
-        const doneCount = (blk.checklist || []).filter((c) => c.done).length;
-        const totalCount = (blk.checklist || []).length;
-        return `
-        <div class="card-box">
-          <div class="card-box-head">
-            <div>
-              <div class="card-box-title">${escapeHtml(blk.title)}</div>
-              <div class="muted-small">${escapeHtml(dateKey)} · ${minsToFriendly(blk.startMin)} (${blk.duration || 30}m)</div>
-            </div>
-            <button type="button" class="chip-btn" data-jump-date="${escapeHtml(dateKey)}">Open Day</button>
-          </div>
-          ${blk.note ? `<div style="font-size:13.5px">${escapeHtml(blk.note)}</div>` : ''}
-          <div class="task-badges">
-            <span class="tag-pill ${blk.status === 'done' ? 'good' : blk.status === 'adjusted' ? 'calm' : ''}">${escapeHtml(blk.status || 'planned')}</span>
-            ${totalCount ? `<span class="tag-pill">${doneCount}/${totalCount} steps checked</span>` : ''}
-          </div>
-        </div>`;
-      })
-      .join('');
-
-    wrap.querySelectorAll('[data-jump-date]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.currentDate = btn.dataset.jumpDate;
-        switchTab('schedule');
-        fetchGcalEventsForDate(state.currentDate);
-        renderSchedule();
-      });
-    });
-  }
-
-  function exportBackupJson() {
-    const payload = {
-      exportedAt: new Date().toISOString(),
-      app: 'SteadyFlow',
-      days: state.days,
-      contextCards: state.contextCards,
-      tasks: state.tasks,
-      library: state.library,
-      templates: state.templates,
-      settings: state.settings
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `steadyflow-backup-${todayKey()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('Backup JSON downloaded.');
-  }
-
-  function importBackupJson(file) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(reader.result);
-        if (!parsed || typeof parsed !== 'object') throw new Error('Invalid JSON');
-        if (parsed.days) state.days = parsed.days;
-        if (parsed.contextCards) state.contextCards = parsed.contextCards;
-        if (parsed.tasks) state.tasks = parsed.tasks;
-        if (parsed.library) state.library = parsed.library;
-        if (parsed.templates) state.templates = parsed.templates;
-        if (parsed.settings) state.settings = Object.assign(state.settings, parsed.settings);
-        persistLocalStore();
-        renderAll();
-        showToast('Backup restored locally.');
-      } catch (e) {
-        showToast('Could not read that backup file.');
-      }
-    };
-    reader.readAsText(file);
-  }
-
-  // =========================================================================
-  // NAVIGATION, THEME & EVENT WIRING
-  // =========================================================================
-  function switchTab(tab) {
-    state.activeTab = tab;
-    document.querySelectorAll('.tab-view').forEach((v) => v.classList.remove('active'));
-    document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
-    $(`view-${tab}`).classList.add('active');
-    document.querySelector(`.nav-btn[data-tab="${tab}"]`).classList.add('active');
-    if (tab === 'log') renderLog();
-  }
-
-  function applyTheme() {
-    const isDark = state.settings.theme === 'dark';
-    document.body.classList.toggle('theme-dark', isDark);
-    $('btn-theme-toggle').textContent = isDark ? 'Light Mode' : 'Night Mode';
-  }
-
-  function renderAll() {
-    renderSchedule();
-    renderContextCards();
-    renderTasks();
-    renderLibrary();
-    renderLog();
-  }
-
-  function bindEvents() {
-    // Member labels from config
-    if (CFG.memberNames) {
-      $('filter-me-label').textContent = CFG.memberNames.me || 'Mine';
-      $('filter-partner-label').textContent = CFG.memberNames.partner || 'Partner';
-      $('filter-together-label').textContent = CFG.memberNames.together || 'Together';
-    }
-
-    // Tap sync dot anytime for manual cloud refresh
-    $('sync-dot').style.cursor = 'pointer';
-    $('sync-dot').addEventListener('click', () => {
-      if (state.cloudMode && state.firebaseUser) {
-        attachFirestoreListeners();
-        forceCloudRefresh(true);
-      } else {
-        openModal('modal-sync');
-      }
-    });
-
-    // Top Strip
-    $('btn-prev-day').addEventListener('click', () => {
-      state.currentDate = shiftDateKey(state.currentDate, -1);
-      state.expandedCalIds.clear();
-      fetchGcalEventsForDate(state.currentDate);
-      renderSchedule();
-    });
-    $('btn-next-day').addEventListener('click', () => {
-      state.currentDate = shiftDateKey(state.currentDate, 1);
-      state.expandedCalIds.clear();
-      fetchGcalEventsForDate(state.currentDate);
-      renderSchedule();
-    });
-    $('btn-date-label').addEventListener('click', () => {
-      state.currentDate = todayKey();
-      state.expandedCalIds.clear();
-      fetchGcalEventsForDate(state.currentDate);
-      renderSchedule();
-      showToast('Jumped to Today');
-    });
-    $('btn-quick-add').addEventListener('click', () => openNewBlockModal(null));
-
-    $('btn-toggle-controls').addEventListener('click', () => {
-      state.controlsOpen = !state.controlsOpen;
-      $('global-controls').classList.toggle('hidden', !state.controlsOpen);
-      $('btn-toggle-controls').setAttribute('aria-expanded', String(state.controlsOpen));
-      $('controls-caret').innerHTML = state.controlsOpen ? '&#9652;' : '&#9662;';
-    });
-
-    // Global Controls Drawer
-    $('btn-ripple-10').addEventListener('click', () => applyRipple(10, false));
-    $('btn-ripple-30').addEventListener('click', () => applyRipple(30, false));
-    $('btn-reset-breathe').addEventListener('click', () => applyRipple(20, true));
-
-    document.querySelectorAll('[data-zoom]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.zoom = Number(btn.dataset.zoom);
-        document.querySelectorAll('[data-zoom]').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        renderSchedule();
-      });
-    });
-
-    document.querySelectorAll('[data-owner]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.ownerFilter = btn.dataset.owner;
-        document.querySelectorAll('[data-owner]').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        renderSchedule();
-      });
-    });
-
-    $('quick-template-select').addEventListener('change', (e) => {
-      if (e.target.value) {
-        applyPageTemplate(e.target.value);
-        e.target.value = '';
-      }
-    });
-    $('btn-save-day-template').addEventListener('click', saveCurrentDayAsTemplate);
-    $('btn-save-template-from-tab').addEventListener('click', saveCurrentDayAsTemplate);
-
-    $('btn-cloud-auth').addEventListener('click', () => openModal('modal-sync'));
-    $('btn-gcal-connect').addEventListener('click', () => {
-      if (state.gcalToken) openModal('modal-sync');
-      else connectGoogleCalendar();
-    });
-    $('btn-gcal-refresh').addEventListener('click', () => {
-      fetchGcalEventsForDate(state.currentDate, true);
-      showToast('Refreshing Google Calendar…');
-    });
-    $('btn-theme-toggle').addEventListener('click', () => {
-      state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
-      applyTheme();
-      saveSettings();
-    });
-
-    // Bottom Navigation
-    document.querySelectorAll('.nav-btn').forEach((btn) => {
-      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-    });
-
-    // Subtabs inside Lists & Library
-    document.querySelectorAll('.subtab-bar').forEach((bar) => {
-      bar.querySelectorAll('.subtab-btn').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const parent = bar.parentElement;
-          bar.querySelectorAll('.subtab-btn').forEach((b) => b.classList.remove('active'));
-          parent.querySelectorAll('.subtab-panel').forEach((p) => p.classList.remove('active'));
-          btn.classList.add('active');
-          $(`subtab-${btn.dataset.subtab}`).classList.add('active');
-        });
-      });
-    });
-
-    // Focus Lens buttons
-    document.querySelectorAll('.lens-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.taskLens = btn.dataset.lens;
-        document.querySelectorAll('.lens-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        renderTasks();
-      });
-    });
-
-    // Modal close buttons & backdrop clicks
-    document.querySelectorAll('.modal-close').forEach((btn) => {
-      btn.addEventListener('click', () => closeModal(btn.dataset.close));
-    });
-    document.querySelectorAll('.modal-backdrop').forEach((bg) => {
-      bg.addEventListener('click', (e) => {
-        if (e.target === bg) bg.classList.add('hidden');
-      });
-    });
-
-    // Block Modal interactions
-    document.querySelectorAll('[data-nudge-start]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const cur = timeStrToMins($('block-start-input').value);
-        $('block-start-input').value = minsToTimeStr(cur + Number(btn.dataset.nudgeStart));
-      });
-    });
-    document.querySelectorAll('[data-nudge-dur]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const cur = Number($('block-duration-input').value) || 30;
-        $('block-duration-input').value = Math.max(10, cur + Number(btn.dataset.nudgeDur));
-      });
-    });
-
-    const addChecklistStep = () => {
-      const inp = $('new-checklist-item-input');
-      const val = inp.value.trim();
-      if (!val) return;
-      state.draftChecklist.push({ id: uid('ck'), text: val, done: false });
-      inp.value = '';
-      renderDraftChecklist();
-    };
-    $('btn-add-checklist-item').addEventListener('click', addChecklistStep);
-    $('new-checklist-item-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        addChecklistStep();
-      }
-    });
-
-    $('btn-save-block').addEventListener('click', saveBlockFromModal);
-
-    $('btn-delete-block').addEventListener('click', () => {
-      if (state.editingLibraryId && state.editingLibraryId !== '__new__') {
-        deleteDoc('library', state.editingLibraryId);
-        closeModal('modal-block');
-        renderAll();
-        showToast('Removed from Library.');
-        return;
-      }
-      if (!state.editingBlockId) return;
-      mutateDay(state.currentDate, {
-        type: 'deleteBlock',
-        blockId: state.editingBlockId,
-        sourceLibraryId: state.editingBlockSourceLibId || null
-      });
-      closeModal('modal-block');
-      renderAll();
-      showToast('Schedule item removed.');
-    });
-
-    $('btn-move-tomorrow').addEventListener('click', () => {
-      if (!state.editingBlockId) return;
-      const { record } = getDayRecord(state.currentDate);
-      const blk = (record.blocks || []).find((b) => b.id === state.editingBlockId);
-      if (!blk) return;
-
-      mutateDay(state.currentDate, {
-        type: 'deleteBlock',
-        blockId: blk.id,
-        sourceLibraryId: blk.sourceLibraryId || null
-      });
-
-      const tmrwKey = shiftDateKey(state.currentDate, 1);
-      const movedBlk = clone(blk);
-      if (movedBlk.id.startsWith('def_')) movedBlk.id = uid('blk');
-      delete movedBlk.sourceLibraryId;
-      movedBlk.status = 'planned';
-
-      mutateDay(tmrwKey, { type: 'upsertBlock', block: movedBlk });
-
-      closeModal('modal-block');
-      renderAll();
-      showToast('Moved gently to tomorrow.');
-    });
-
-    $('btn-watch-ping').addEventListener('click', () => {
-      const title = $('block-title-input').value.trim() || 'SteadyFlow Block';
-      const startMin = snap10(timeStrToMins($('block-start-input').value));
-      const duration = Math.max(10, Number($('block-duration-input').value) || 30);
-      pushWatchReminderForBlock({ title, startMin, duration, checklist: state.draftChecklist });
-    });
-
-    // Context Card Modal interactions
-    $('btn-new-context-card').addEventListener('click', () => openContextCardModal(null));
-    const addCtxItem = () => {
-      const inp = $('new-context-item-input');
-      if (!inp.value.trim()) return;
-      state.draftContextItems.push({ id: uid('ci'), text: inp.value.trim(), done: false });
-      inp.value = '';
-      renderDraftContextItems();
-    };
-    $('btn-add-context-item').addEventListener('click', addCtxItem);
-    $('new-context-item-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        addCtxItem();
-      }
-    });
-    $('btn-save-context').addEventListener('click', saveContextCardFromModal);
-    $('btn-delete-context').addEventListener('click', () => {
-      if (!state.editingContextId) return;
-      if (confirm('Delete this Context Card?')) {
-        deleteDoc('contextCards', state.editingContextId);
-        closeModal('modal-context');
-        renderAll();
-      }
-    });
-
-    // Task Modal interactions
-    $('btn-new-task').addEventListener('click', () => openTaskModal(null));
-    $('btn-save-task').addEventListener('click', saveTaskFromModal);
-    $('btn-delete-task').addEventListener('click', () => {
-      if (!state.editingTaskId) return;
-      deleteDoc('tasks', state.editingTaskId);
-      closeModal('modal-task');
-      renderTasks();
-    });
-
-    // Library Modal trigger
-    $('btn-new-library-item').addEventListener('click', () => openEditLibraryModal(null));
-
-    // Log search & backup
-    $('log-search-input').addEventListener('input', renderLog);
-    $('log-status-filter').addEventListener('change', renderLog);
-    $('btn-export-json').addEventListener('click', exportBackupJson);
-    $('input-import-json').addEventListener('change', (e) => {
-      if (e.target.files && e.target.files[0]) importBackupJson(e.target.files[0]);
-      e.target.value = '';
-    });
-
-    // Sync Modal buttons
-    $('btn-firebase-signin').addEventListener('click', signInFirebase);
-    $('btn-firebase-signout').addEventListener('click', () => {
-      if (window.firebase && firebase.auth) firebase.auth().signOut();
-    });
-    $('btn-modal-gcal-connect').addEventListener('click', connectGoogleCalendar);
-    $('btn-modal-gcal-disconnect').addEventListener('click', disconnectGoogleCalendar);
-
-    $('btn-clear-today').addEventListener('click', () => {
-      if (confirm(`Clear all flexible blocks on ${friendlyDateLabel(state.currentDate)}?`)) {
-        mutateDay(state.currentDate, { type: 'replaceDay', blocks: [] });
-        closeModal('modal-sync');
-        renderSchedule();
-        showToast('Cleared flexible blocks for this day.');
-      }
-    });
-
-    $('btn-reset-demo').addEventListener('click', () => {
-      if (confirm('Reset local storage back to starter data? (Does not affect cloud data if signed out)')) {
-        localStorage.removeItem(LOCAL_STORAGE_KEY);
-        localStorage.removeItem(PENDING_OPS_KEY);
-        loadLocalStore();
-        closeModal('modal-sync');
-        renderAll();
-        showToast('Local data reset.');
-      }
-    });
-
-    // Automatic wake-up & network recovery for Android PWAs
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') {
-        state.lastHiddenAt = Date.now();
-        return;
-      }
-      if (state.cloudMode && state.firebaseUser) {
-        const awayMs = state.lastHiddenAt ? Date.now() - state.lastHiddenAt : 0;
-        if (awayMs > 8000) {
-          attachFirestoreListeners();
-        }
-        forceCloudRefresh(false);
-      }
-    });
-
-    window.addEventListener('online', () => {
-      if (state.cloudMode && state.firebaseUser) {
-        attachFirestoreListeners();
-        forceCloudRefresh(false);
-      }
-    });
-  }
-
-  // =========================================================================
-  // BOOT
-  // =========================================================================
-  function boot() {
-    loadLocalStore();
-    applyTheme();
-    bindEvents();
-    renderAll();
-    initFirebaseIfConfigured();
-    restoreCachedGcalToken();
-
-    // Update "Now" line once a minute
-    setInterval(() => {
-      if (state.activeTab === 'schedule' && state.currentDate === todayKey()) {
-        renderSchedule();
-      }
-    }, 60000);
-
-    // Register Service Worker for PWA install & offline shell when served over HTTPS/localhost
-    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
-    }
-
-    // Gently scroll to around 7:30 AM (or current hour) on first load
-    setTimeout(() => {
-      const scrollEl = $('timeline-scroll');
-      const pxPerHour = ZOOM_PX_PER_HOUR[state.zoom] || 132;
-      const nowH = new Date().getHours();
-      const targetHour = Math.max(CFG.dayStartHour ?? 6, Math.min(nowH - 1, 18));
-      scrollEl.scrollTop = Math.max(0, (targetHour - (CFG.dayStartHour ?? 6)) * pxPerHour);
-    }, 60);
-  }
-
-  document.addEventListener('DOMContentLoaded', boot);
-})();
+              <input type="checkbox" data-default-lib="${escapeHtml(item.id)}" ${
