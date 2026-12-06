@@ -35,6 +35,10 @@
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
+  function clone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
   function formatDateKey(date) {
     const y = date.getFullYear();
     const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -508,6 +512,10 @@
     firebaseUser: null,
     db: null,
     unsubscribers: [],
+    hasSeededCloud: false,
+    flushingOps: false,
+    retryTimer: null,
+    lastHiddenAt: 0,
 
     gcalToken: null,
     gcalTokenExpiry: 0,
@@ -517,6 +525,7 @@
 
     // Modal working drafts
     editingBlockId: null,
+    editingBlockSourceLibId: null,
     editingLibraryId: null, // when editing directly from Library tab
     draftChecklist: [],
     draftLinkedCards: new Set(),
@@ -526,9 +535,28 @@
   };
 
   // =========================================================================
-  // STORAGE LAYER (Local Mode + Live Firebase Firestore Two-Person Sync)
+  // STORAGE LAYER (Local Mode + Atomic Block-Level Firestore Sync v2)
   // =========================================================================
   const LOCAL_STORAGE_KEY = 'steadyflow_v1_store';
+  const PENDING_OPS_KEY = 'steadyflow_v2_pending_ops';
+
+  function loadPendingOps() {
+    try {
+      const raw = localStorage.getItem(PENDING_OPS_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function savePendingOps(ops) {
+    try {
+      localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(ops));
+    } catch (e) {
+      console.warn('Could not save pending sync queue:', e);
+    }
+  }
 
   function loadLocalStore() {
     try {
@@ -573,18 +601,173 @@
     return state.db.collection('households').doc(CFG.householdId || 'home_household');
   }
 
-  async function saveDay(dateKey, dayObj) {
-    dayObj.date = dateKey;
-    dayObj.updatedAt = Date.now();
-    state.days[dateKey] = dayObj;
-    persistLocalStore();
-    if (state.cloudMode && state.firebaseUser && state.db) {
-      try {
-        await householdRef().collection('days').doc(dateKey).set(dayObj);
-      } catch (e) {
-        console.error('Firestore saveDay error:', e);
-        showToast('Saved locally — will sync when back online.');
+  function buildDefaultDay(dateKey) {
+    if (dateKey >= todayKey()) {
+      const defaults = Object.values(state.library)
+        .filter((item) => item.isFutureDefault)
+        .sort((a, b) => (a.defaultStart || 0) - (b.defaultStart || 0))
+        .map((item) => ({
+          id: `def_${dateKey}_${item.id}`,
+          sourceLibraryId: item.id,
+          title: item.title,
+          startMin: item.defaultStart ?? 8 * 60,
+          duration: item.duration ?? 30,
+          owner: item.owner || 'me',
+          color: item.color || 'sage',
+          status: 'planned',
+          note: '',
+          linkedCardIds: [...(item.linkedCardIds || [])],
+          checklist: (item.checklist || []).map((c, idx) => ({
+            id: `defck_${item.id}_${c.id || idx}`,
+            text: c.text,
+            done: false
+          }))
+        }));
+      return { date: dateKey, blocks: defaults };
+    }
+    return { date: dateKey, blocks: [] };
+  }
+
+  function findBlockIndex(blocks, blockId, sourceLibraryId) {
+    let idx = blocks.findIndex((b) => b.id === blockId);
+    if (idx === -1 && sourceLibraryId) {
+      idx = blocks.findIndex((b) => b.sourceLibraryId === sourceLibraryId);
+    }
+    return idx;
+  }
+
+  function applyDayOp(dayObj, op) {
+    const next = clone(dayObj || { date: op.dateKey || state.currentDate, blocks: [] });
+    next.blocks = Array.isArray(next.blocks) ? next.blocks : [];
+
+    if (op.type === 'upsertBlock') {
+      const idx = findBlockIndex(next.blocks, op.block.id, op.matchSourceLibraryId);
+      if (idx !== -1) {
+        next.blocks[idx] = { ...next.blocks[idx], ...clone(op.block) };
+      } else {
+        next.blocks.push(clone(op.block));
       }
+    } else if (op.type === 'deleteBlock') {
+      next.blocks = next.blocks.filter(
+        (b) => b.id !== op.blockId && (!op.sourceLibraryId || b.sourceLibraryId !== op.sourceLibraryId)
+      );
+    } else if (op.type === 'toggleCheck') {
+      const idx = findBlockIndex(next.blocks, op.blockId, op.sourceLibraryId);
+      if (idx !== -1) {
+        const blk = next.blocks[idx];
+        blk.checklist = Array.isArray(blk.checklist) ? blk.checklist : [];
+        let item = blk.checklist.find((i) => i.id === op.checkId);
+        if (!item && op.checkText) {
+          item = blk.checklist.find((i) => i.text === op.checkText);
+        }
+        if (item) item.done = !!op.checked;
+        if (blk.checklist.length && blk.checklist.every((i) => i.done)) {
+          blk.status = 'done';
+        } else if (blk.status === 'done' && !op.checked) {
+          blk.status = 'planned';
+        }
+      }
+    } else if (op.type === 'ripple') {
+      next.blocks.forEach((b) => {
+        if (b.status === 'done') return;
+        const bEnd = b.startMin + (b.duration || 30);
+        if (bEnd > op.cutoff) {
+          b.startMin = Math.min(DAY_END_MIN - 10, b.startMin + op.deltaMins);
+          if (b.status === 'planned') b.status = 'adjusted';
+        }
+      });
+      if (op.resetBlock && !next.blocks.some((b) => b.id === op.resetBlock.id)) {
+        next.blocks.push(clone(op.resetBlock));
+      }
+    } else if (op.type === 'replaceDay') {
+      next.blocks = clone(op.blocks || []);
+      if (op.templateApplied) {
+        next.templateApplied = op.templateApplied;
+      } else {
+        delete next.templateApplied;
+      }
+    }
+
+    next.updatedAt = Date.now();
+    return next;
+  }
+
+  function applyPendingOpsOverlay(daysMap) {
+    const ops = loadPendingOps();
+    ops.forEach((entry) => {
+      const base =
+        daysMap[entry.dateKey] ||
+        (entry.op.type === 'replaceDay' ? { date: entry.dateKey, blocks: [] } : buildDefaultDay(entry.dateKey));
+      const updated = applyDayOp(base, entry.op);
+      updated.date = entry.dateKey;
+      daysMap[entry.dateKey] = updated;
+    });
+  }
+
+  function mutateDay(dateKey, op) {
+    const base =
+      state.days[dateKey] ||
+      (op.type === 'replaceDay' ? { date: dateKey, blocks: [] } : buildDefaultDay(dateKey));
+    const updated = applyDayOp(base, op);
+    updated.date = dateKey;
+    state.days[dateKey] = updated;
+    persistLocalStore();
+
+    if (state.cloudMode && state.firebaseUser && state.db) {
+      const ops = loadPendingOps();
+      ops.push({ opId: uid('op'), dateKey, op, createdAt: Date.now() });
+      savePendingOps(ops);
+      flushPendingOps();
+    }
+  }
+
+  async function runDayOpTransaction(dateKey, op) {
+    const docRef = householdRef().collection('days').doc(dateKey);
+    await state.db.runTransaction(async (tx) => {
+      const snap = await tx.get(docRef);
+      let baseDay;
+      if (snap.exists) {
+        baseDay = snap.data();
+        baseDay.blocks = Array.isArray(baseDay.blocks) ? baseDay.blocks : [];
+      } else if (op.type === 'replaceDay') {
+        baseDay = { date: dateKey, blocks: [] };
+      } else {
+        baseDay = buildDefaultDay(dateKey);
+      }
+      const nextDay = applyDayOp(baseDay, op);
+      nextDay.date = dateKey;
+      nextDay.updatedAt = Date.now();
+      tx.set(docRef, nextDay);
+    });
+  }
+
+  async function flushPendingOps() {
+    if (state.flushingOps || !state.cloudMode || !state.firebaseUser || !state.db) return;
+    state.flushingOps = true;
+    clearTimeout(state.retryTimer);
+    state.retryTimer = null;
+
+    try {
+      while (true) {
+        const ops = loadPendingOps();
+        if (!ops.length) break;
+        const head = ops[0];
+        await runDayOpTransaction(head.dateKey, head.op);
+        const remaining = loadPendingOps().filter((o) => o.opId !== head.opId);
+        savePendingOps(remaining);
+      }
+      updateSyncIndicator('online', `Live household sync active (v2 · ${state.firebaseUser.email})`);
+    } catch (e) {
+      console.error('Firestore merge sync error:', e);
+      if (e && e.code === 'permission-denied') {
+        updateSyncIndicator('error', 'Sync permission issue — check firestore.rules.');
+        showToast('Sync permission denied — check firestore.rules.');
+      } else {
+        updateSyncIndicator('syncing', 'Saved locally — retrying cloud merge…');
+        state.retryTimer = setTimeout(() => flushPendingOps(), 8000);
+      }
+    } finally {
+      state.flushingOps = false;
     }
   }
 
@@ -599,6 +782,26 @@
       } catch (e) {
         console.error(`Firestore save ${col} error:`, e);
       }
+    }
+  }
+
+  async function mutateContextCardCloud(cardId, mutator) {
+    if (!state.cloudMode || !state.firebaseUser || !state.db) return;
+    const docRef = householdRef().collection('contextCards').doc(cardId);
+    try {
+      await state.db.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        const base = snap.exists ? snap.data() : clone(state.contextCards[cardId]);
+        if (!base) return;
+        base.items = Array.isArray(base.items) ? base.items : [];
+        mutator(base);
+        base.updatedAt = Date.now();
+        tx.set(docRef, base);
+      });
+    } catch (e) {
+      console.error('Context card merge error:', e);
+      const fallback = state.contextCards[cardId];
+      if (fallback) saveDoc('contextCards', cardId, fallback);
     }
   }
 
@@ -628,7 +831,7 @@
   function updateSyncIndicator(status, titleText) {
     const dot = $('sync-dot');
     dot.className = `sync-dot ${status}`;
-    dot.title = titleText;
+    dot.title = `${titleText} (Tap to sync now)`;
     const detail = $('sync-status-detail');
     if (detail) detail.textContent = titleText;
   }
@@ -653,7 +856,13 @@
         firebase.initializeApp(CFG.firebase);
       }
       state.db = firebase.firestore();
-      state.db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
+      // Force reliable HTTPS long-polling (prevents Android PWA silent stream stalls)
+      // and avoid IndexedDB multi-tab persistence locks.
+      try {
+        state.db.settings({ experimentalForceLongPolling: true });
+      } catch (settingsErr) {
+        console.warn('Firestore settings note:', settingsErr);
+      }
 
       const auth = firebase.auth();
       auth.getRedirectResult().catch((err) => {
@@ -681,10 +890,12 @@
 
         state.firebaseUser = user;
         $('btn-firebase-signin').classList.add('hidden');
+        $('btn-firebase-signout').classList.add('hidden');
         $('btn-firebase-signout').classList.remove('hidden');
         updateSyncIndicator('syncing', `Connecting live sync as ${user.email}…`);
 
         await attachFirestoreListeners();
+        await flushPendingOps();
       });
     } catch (e) {
       console.error('Firebase init failed:', e);
@@ -694,23 +905,30 @@
   }
 
   async function attachFirestoreListeners() {
+    if (!state.db || !state.firebaseUser) return;
+    state.unsubscribers.forEach((u) => u());
+    state.unsubscribers = [];
+
     const root = householdRef();
     const collections = ['days', 'contextCards', 'tasks', 'library', 'templates'];
 
     // Seed starter cards/templates once if the cloud household is brand new
-    try {
-      const checkSnap = await root.collection('templates').limit(1).get();
-      if (checkSnap.empty) {
-        const seed = createStarterData();
-        const batch = state.db.batch();
-        Object.entries(seed.contextCards).forEach(([id, v]) => batch.set(root.collection('contextCards').doc(id), v));
-        Object.entries(seed.library).forEach(([id, v]) => batch.set(root.collection('library').doc(id), v));
-        Object.entries(seed.templates).forEach(([id, v]) => batch.set(root.collection('templates').doc(id), v));
-        Object.entries(seed.tasks).forEach(([id, v]) => batch.set(root.collection('tasks').doc(id), v));
-        await batch.commit();
+    if (!state.hasSeededCloud) {
+      state.hasSeededCloud = true;
+      try {
+        const checkSnap = await root.collection('templates').limit(1).get();
+        if (checkSnap.empty) {
+          const seed = createStarterData();
+          const batch = state.db.batch();
+          Object.entries(seed.contextCards).forEach(([id, v]) => batch.set(root.collection('contextCards').doc(id), v));
+          Object.entries(seed.library).forEach(([id, v]) => batch.set(root.collection('library').doc(id), v));
+          Object.entries(seed.templates).forEach(([id, v]) => batch.set(root.collection('templates').doc(id), v));
+          Object.entries(seed.tasks).forEach(([id, v]) => batch.set(root.collection('tasks').doc(id), v));
+          await batch.commit();
+        }
+      } catch (e) {
+        console.warn('Initial cloud check warning:', e);
       }
-    } catch (e) {
-      console.warn('Initial cloud check warning:', e);
     }
 
     collections.forEach((col) => {
@@ -720,14 +938,17 @@
           snap.forEach((doc) => {
             map[doc.id] = doc.data();
           });
+          if (col === 'days') {
+            applyPendingOpsOverlay(map);
+          }
           state[col] = map;
           persistLocalStore();
-          updateSyncIndicator('online', `Live household sync active (${state.firebaseUser.email})`);
+          updateSyncIndicator('online', `Live household sync active (v2 · ${state.firebaseUser.email})`);
           renderAll();
         },
         (err) => {
           console.error(`Snapshot error on ${col}:`, err);
-          updateSyncIndicator('error', 'Sync permission or network issue — check firestore.rules.');
+          updateSyncIndicator('error', 'Sync permission or network issue — tap dot to retry.');
         }
       );
       state.unsubscribers.push(unsub);
@@ -741,6 +962,35 @@
       }
     });
     state.unsubscribers.push(unsubSettings);
+  }
+
+  async function forceCloudRefresh(showFeedback = false) {
+    if (!state.cloudMode || !state.firebaseUser || !state.db) return;
+    updateSyncIndicator('syncing', `Refreshing cloud sync (${state.firebaseUser.email})…`);
+    await flushPendingOps();
+    try {
+      const root = householdRef();
+      const cols = ['days', 'contextCards', 'tasks', 'library', 'templates'];
+      await Promise.all(
+        cols.map(async (col) => {
+          const snap = await root.collection(col).get({ source: 'server' });
+          const map = {};
+          snap.forEach((doc) => {
+            map[doc.id] = doc.data();
+          });
+          if (col === 'days') applyPendingOpsOverlay(map);
+          state[col] = map;
+        })
+      );
+      persistLocalStore();
+      updateSyncIndicator('online', `Live household sync active (v2 · ${state.firebaseUser.email})`);
+      renderAll();
+      if (showFeedback) showToast('Synced with cloud.');
+    } catch (e) {
+      console.warn('Cloud refresh warning:', e);
+      updateSyncIndicator('error', 'Sync paused — tap dot to retry.');
+      if (showFeedback) showToast('Could not reach cloud — check connection.');
+    }
   }
 
   async function signInFirebase() {
@@ -806,6 +1056,10 @@
           );
           showToast('Google Calendar connected.');
           onGcalConnected();
+          // Ensure Firestore listeners stay fresh after returning from Google OAuth
+          if (state.cloudMode && state.firebaseUser) {
+            attachFirestoreListeners();
+          }
         }
       });
     }
@@ -1052,40 +1306,8 @@
     if (state.days[dateKey]) {
       return { record: state.days[dateKey], isVirtualDefault: false };
     }
-    // Auto-populate future (or empty today) days from Library items marked isFutureDefault
-    if (dateKey >= todayKey()) {
-      const defaults = Object.values(state.library)
-        .filter((item) => item.isFutureDefault)
-        .sort((a, b) => (a.defaultStart || 0) - (b.defaultStart || 0))
-        .map((item) => ({
-          id: `def_${item.id}`,
-          sourceLibraryId: item.id,
-          title: item.title,
-          startMin: item.defaultStart ?? 8 * 60,
-          duration: item.duration ?? 30,
-          owner: item.owner || 'me',
-          color: item.color || 'sage',
-          status: 'planned',
-          note: '',
-          linkedCardIds: [...(item.linkedCardIds || [])],
-          checklist: (item.checklist || []).map((c) => ({ id: uid('ck'), text: c.text, done: false }))
-        }));
-      return { record: { date: dateKey, blocks: defaults }, isVirtualDefault: defaults.length > 0 };
-    }
-    return { record: { date: dateKey, blocks: [] }, isVirtualDefault: false };
-  }
-
-  function ensureMaterializedDay(dateKey) {
-    const { record } = getDayRecord(dateKey);
-    if (!state.days[dateKey]) {
-      // Deep copy so editing virtual defaults creates a real saved day record
-      const materialized = JSON.parse(JSON.stringify(record));
-      materialized.blocks.forEach((b) => {
-        if (b.id.startsWith('def_')) b.id = uid('blk');
-      });
-      state.days[dateKey] = materialized;
-    }
-    return state.days[dateKey];
+    const defDay = buildDefaultDay(dateKey);
+    return { record: defDay, isVirtualDefault: defDay.blocks.length > 0 };
   }
 
   // =========================================================================
@@ -1429,7 +1651,6 @@
 
   function computeOverlapLanes(blocks) {
     const result = blocks.map(() => ({ col: 0, cols: 1 }));
-    // Group overlapping clusters
     let cluster = [];
     let clusterEnd = -1;
 
@@ -1474,23 +1695,20 @@
   }
 
   function toggleBlockChecklistItem(blockId, checkId, checked) {
-    const day = ensureMaterializedDay(state.currentDate);
-    // Find block (handle virtual->materialized id remap if needed)
-    let blk = day.blocks.find((b) => b.id === blockId);
-    if (!blk && blockId.startsWith('def_')) {
-      const srcId = blockId.slice(4);
-      blk = day.blocks.find((b) => b.sourceLibraryId === srcId);
-    }
+    const { record } = getDayRecord(state.currentDate);
+    const blk = (record.blocks || []).find((b) => b.id === blockId);
     if (!blk) return;
     const item = (blk.checklist || []).find((i) => i.id === checkId);
-    if (item) item.done = checked;
-    // Gently mark block done if every step is checked
-    if (blk.checklist && blk.checklist.length && blk.checklist.every((i) => i.done)) {
-      blk.status = 'done';
-    } else if (blk.status === 'done' && !checked) {
-      blk.status = 'planned';
-    }
-    saveDay(state.currentDate, day);
+
+    mutateDay(state.currentDate, {
+      type: 'toggleCheck',
+      blockId: blk.id,
+      sourceLibraryId: blk.sourceLibraryId || null,
+      checkId,
+      checkText: item ? item.text : null,
+      checked: !!checked
+    });
+
     renderSchedule();
     renderLog();
   }
@@ -1499,44 +1717,43 @@
   // "LIFE HAPPENED" RIPPLE ENGINE
   // =========================================================================
   function applyRipple(deltaMins, insertResetBlock = false) {
-    const day = ensureMaterializedDay(state.currentDate);
+    const { record } = getDayRecord(state.currentDate);
     const now = new Date();
     const isToday = state.currentDate === todayKey();
     const cutoff = isToday
       ? Math.max(DAY_START_MIN, snap10(now.getHours() * 60 + now.getMinutes()))
       : DAY_START_MIN;
 
-    let movedCount = 0;
-    day.blocks.forEach((b) => {
-      if (b.status === 'done') return;
-      const bEnd = b.startMin + (b.duration || 30);
-      if (bEnd > cutoff) {
-        b.startMin = Math.min(DAY_END_MIN - 10, b.startMin + deltaMins);
-        if (b.status === 'planned') b.status = 'adjusted';
-        movedCount++;
-      }
+    const movedCount = (record.blocks || []).filter(
+      (b) => b.status !== 'done' && (b.startMin + (b.duration || 30)) > cutoff
+    ).length;
+
+    const resetBlock = insertResetBlock
+      ? {
+          id: uid('blk'),
+          title: 'Reset & Breathe',
+          startMin: Math.min(DAY_END_MIN - 20, cutoff),
+          duration: 20,
+          owner: 'me',
+          color: 'lavender',
+          status: 'planned',
+          note: 'Took a gentle breather to reset the day.',
+          linkedCardIds: [],
+          checklist: [
+            { id: uid('ck'), text: 'Step away & drop the shoulders', done: false },
+            { id: uid('ck'), text: 'Glass of water or cuppa', done: false },
+            { id: uid('ck'), text: 'Choose just one next small step', done: false }
+          ]
+        }
+      : null;
+
+    mutateDay(state.currentDate, {
+      type: 'ripple',
+      cutoff,
+      deltaMins,
+      resetBlock
     });
 
-    if (insertResetBlock) {
-      day.blocks.push({
-        id: uid('blk'),
-        title: 'Reset & Breathe',
-        startMin: Math.min(DAY_END_MIN - 20, cutoff),
-        duration: 20,
-        owner: 'me',
-        color: 'lavender',
-        status: 'planned',
-        note: 'Took a gentle breather to reset the day.',
-        linkedCardIds: [],
-        checklist: [
-          { id: uid('ck'), text: 'Step away & drop the shoulders', done: false },
-          { id: uid('ck'), text: 'Glass of water or cuppa', done: false },
-          { id: uid('ck'), text: 'Choose just one next small step', done: false }
-        ]
-      });
-    }
-
-    saveDay(state.currentDate, day);
     renderSchedule();
     showToast(
       insertResetBlock
@@ -1647,6 +1864,7 @@
 
   function openNewBlockModal(startMin = null, prefill = null) {
     state.editingBlockId = null;
+    state.editingBlockSourceLibId = null;
     state.editingLibraryId = null;
     $('modal-block-title').textContent = 'New Schedule Item';
     $('quick-create-helpers').classList.remove('hidden');
@@ -1677,14 +1895,12 @@
   }
 
   function openEditBlockModal(blockId) {
-    const day = ensureMaterializedDay(state.currentDate);
-    let blk = day.blocks.find((b) => b.id === blockId);
-    if (!blk && blockId.startsWith('def_')) {
-      blk = day.blocks.find((b) => b.sourceLibraryId === blockId.slice(4));
-    }
+    const { record } = getDayRecord(state.currentDate);
+    const blk = (record.blocks || []).find((b) => b.id === blockId);
     if (!blk) return;
 
     state.editingBlockId = blk.id;
+    state.editingBlockSourceLibId = blk.sourceLibraryId || null;
     state.editingLibraryId = null;
     $('modal-block-title').textContent = 'Block Controls & Details';
     $('quick-create-helpers').classList.add('hidden');
@@ -1711,6 +1927,7 @@
   function openEditLibraryModal(libId = null) {
     const existing = libId ? state.library[libId] : null;
     state.editingBlockId = null;
+    state.editingBlockSourceLibId = null;
     state.editingLibraryId = libId || '__new__';
     $('modal-block-title').textContent = existing ? 'Edit Saved Routine / Item' : 'New Saved Routine / Item';
     $('quick-create-helpers').classList.add('hidden');
@@ -1783,39 +2000,28 @@
       return;
     }
 
-    // Case B: Saving onto Current Day Schedule
-    const day = ensureMaterializedDay(state.currentDate);
-    if (state.editingBlockId) {
-      const idx = day.blocks.findIndex((b) => b.id === state.editingBlockId);
-      if (idx !== -1) {
-        day.blocks[idx] = {
-          ...day.blocks[idx],
-          title,
-          startMin,
-          duration,
-          owner,
-          color,
-          status,
-          note,
-          checklist: cleanChecklist,
-          linkedCardIds
-        };
-      }
-    } else {
-      day.blocks.push({
-        id: uid('blk'),
-        title,
-        startMin,
-        duration,
-        owner,
-        color,
-        status,
-        note,
-        checklist: cleanChecklist,
-        linkedCardIds
-      });
+    // Case B: Saving onto Current Day Schedule (atomic block-level merge)
+    const blockPayload = {
+      id: state.editingBlockId || uid('blk'),
+      title,
+      startMin,
+      duration,
+      owner,
+      color,
+      status,
+      note,
+      checklist: cleanChecklist,
+      linkedCardIds
+    };
+    if (state.editingBlockSourceLibId) {
+      blockPayload.sourceLibraryId = state.editingBlockSourceLibId;
     }
-    saveDay(state.currentDate, day);
+
+    mutateDay(state.currentDate, {
+      type: 'upsertBlock',
+      block: blockPayload,
+      matchSourceLibraryId: state.editingBlockSourceLibId || null
+    });
 
     // Also save to Reusable Library / Future Defaults if checked
     if (saveToLib || makeFutureDefault) {
@@ -1925,19 +2131,29 @@
     if (!card) return;
     const item = (card.items || []).find((i) => i.id === itemId);
     if (item) item.done = checked;
-    saveDoc('contextCards', cardId, card);
+    persistLocalStore();
     renderContextCards();
     renderSchedule();
+    mutateContextCardCloud(cardId, (cloudCard) => {
+      const target = cloudCard.items.find((i) => i.id === itemId);
+      if (target) target.done = checked;
+    });
   }
 
   function addItemToContextCard(cardId, text) {
     const card = state.contextCards[cardId];
     if (!card) return;
+    const newItem = { id: uid('ci'), text, done: false };
     card.items = card.items || [];
-    card.items.push({ id: uid('ci'), text, done: false });
-    saveDoc('contextCards', cardId, card);
+    card.items.push(newItem);
+    persistLocalStore();
     renderContextCards();
     renderSchedule();
+    mutateContextCardCloud(cardId, (cloudCard) => {
+      if (!cloudCard.items.some((i) => i.id === newItem.id)) {
+        cloudCard.items.push(newItem);
+      }
+    });
   }
 
   function openContextCardModal(cardId = null) {
@@ -2166,8 +2382,7 @@
       btn.addEventListener('click', () => {
         const item = state.library[btn.dataset.dropLib];
         if (!item) return;
-        const day = ensureMaterializedDay(state.currentDate);
-        day.blocks.push({
+        const newBlock = {
           id: uid('blk'),
           title: item.title,
           startMin: item.defaultStart ?? 9 * 60,
@@ -2178,8 +2393,8 @@
           note: '',
           linkedCardIds: [...(item.linkedCardIds || [])],
           checklist: (item.checklist || []).map((c) => ({ id: uid('ck'), text: c.text, done: false }))
-        });
-        saveDay(state.currentDate, day);
+        };
+        mutateDay(state.currentDate, { type: 'upsertBlock', block: newBlock });
         switchTab('schedule');
         renderSchedule();
         showToast(`Added "${item.title}" to ${friendlyDateLabel(state.currentDate)}.`);
@@ -2268,7 +2483,11 @@
       checklist: (b.checklist || []).map((c) => ({ id: uid('ck'), text: c.text, done: false }))
     }));
 
-    saveDay(state.currentDate, { date: state.currentDate, blocks: newBlocks, templateApplied: tpl.name });
+    mutateDay(state.currentDate, {
+      type: 'replaceDay',
+      blocks: newBlocks,
+      templateApplied: tpl.name
+    });
     switchTab('schedule');
     renderSchedule();
     showToast(`Applied "${tpl.name}" (calendar untouched).`);
@@ -2442,6 +2661,17 @@
       $('filter-together-label').textContent = CFG.memberNames.together || 'Together';
     }
 
+    // Tap sync dot anytime for manual cloud refresh
+    $('sync-dot').style.cursor = 'pointer';
+    $('sync-dot').addEventListener('click', () => {
+      if (state.cloudMode && state.firebaseUser) {
+        attachFirestoreListeners();
+        forceCloudRefresh(true);
+      } else {
+        openModal('modal-sync');
+      }
+    });
+
     // Top Strip
     $('btn-prev-day').addEventListener('click', () => {
       state.currentDate = shiftDateKey(state.currentDate, -1);
@@ -2597,9 +2827,11 @@
         return;
       }
       if (!state.editingBlockId) return;
-      const day = ensureMaterializedDay(state.currentDate);
-      day.blocks = day.blocks.filter((b) => b.id !== state.editingBlockId);
-      saveDay(state.currentDate, day);
+      mutateDay(state.currentDate, {
+        type: 'deleteBlock',
+        blockId: state.editingBlockId,
+        sourceLibraryId: state.editingBlockSourceLibId || null
+      });
       closeModal('modal-block');
       renderAll();
       showToast('Schedule item removed.');
@@ -2607,17 +2839,23 @@
 
     $('btn-move-tomorrow').addEventListener('click', () => {
       if (!state.editingBlockId) return;
-      const day = ensureMaterializedDay(state.currentDate);
-      const idx = day.blocks.findIndex((b) => b.id === state.editingBlockId);
-      if (idx === -1) return;
-      const [blk] = day.blocks.splice(idx, 1);
-      saveDay(state.currentDate, day);
+      const { record } = getDayRecord(state.currentDate);
+      const blk = (record.blocks || []).find((b) => b.id === state.editingBlockId);
+      if (!blk) return;
+
+      mutateDay(state.currentDate, {
+        type: 'deleteBlock',
+        blockId: blk.id,
+        sourceLibraryId: blk.sourceLibraryId || null
+      });
 
       const tmrwKey = shiftDateKey(state.currentDate, 1);
-      const tmrw = ensureMaterializedDay(tmrwKey);
-      blk.status = 'planned';
-      tmrw.blocks.push(blk);
-      saveDay(tmrwKey, tmrw);
+      const movedBlk = clone(blk);
+      if (movedBlk.id.startsWith('def_')) movedBlk.id = uid('blk');
+      delete movedBlk.sourceLibraryId;
+      movedBlk.status = 'planned';
+
+      mutateDay(tmrwKey, { type: 'upsertBlock', block: movedBlk });
 
       closeModal('modal-block');
       renderAll();
@@ -2689,7 +2927,7 @@
 
     $('btn-clear-today').addEventListener('click', () => {
       if (confirm(`Clear all flexible blocks on ${friendlyDateLabel(state.currentDate)}?`)) {
-        saveDay(state.currentDate, { date: state.currentDate, blocks: [] });
+        mutateDay(state.currentDate, { type: 'replaceDay', blocks: [] });
         closeModal('modal-sync');
         renderSchedule();
         showToast('Cleared flexible blocks for this day.');
@@ -2699,10 +2937,33 @@
     $('btn-reset-demo').addEventListener('click', () => {
       if (confirm('Reset local storage back to starter data? (Does not affect cloud data if signed out)')) {
         localStorage.removeItem(LOCAL_STORAGE_KEY);
+        localStorage.removeItem(PENDING_OPS_KEY);
         loadLocalStore();
         closeModal('modal-sync');
         renderAll();
         showToast('Local data reset.');
+      }
+    });
+
+    // Automatic wake-up & network recovery for Android PWAs
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        state.lastHiddenAt = Date.now();
+        return;
+      }
+      if (state.cloudMode && state.firebaseUser) {
+        const awayMs = state.lastHiddenAt ? Date.now() - state.lastHiddenAt : 0;
+        if (awayMs > 8000) {
+          attachFirestoreListeners();
+        }
+        forceCloudRefresh(false);
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (state.cloudMode && state.firebaseUser) {
+        attachFirestoreListeners();
+        forceCloudRefresh(false);
       }
     });
   }
